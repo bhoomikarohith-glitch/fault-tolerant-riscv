@@ -5,30 +5,31 @@ module rv32i_single (
   output logic [31:0] pc,          // address to fetch
   input  logic [31:0] instr,       // instruction fetched
   // ---- data memory port
-  output logic        memwrite,    // 1 = store this cycle
-  output logic [2:0]  memfunct3,   // size/sign of the load or store
+  output logic        memwrite,    // 1 = store this cycle (MEM stage)
+  output logic [2:0]  memfunct3,   // size/sign of the load or store (MEM stage)
   output logic [31:0] aluresult,   // memory address
   output logic [31:0] writedata,   // store data
   input  logic [31:0] readdata     // load data
 );
 
+  // Instruction currently in DECODE; the controller decodes this one.
+  logic [31:0] instrD;
+
   // Wires carrying control signals from the controller to the datapath.
   logic       regwrite, alusrc, branch, jump, jalr;
+  logic       memwriteD;           // memwrite before it is pipelined
   logic [2:0] immsrc, resultsrc;
   logic [3:0] alucontrol;
 
-  // Data memory needs funct3 to know byte / halfword / word and signed or not.
-  assign memfunct3 = instr[14:12];
-
   controller u_controller (
-    .op         (instr[6:0]),      // opcode
-    .funct3     (instr[14:12]),
-    .funct7b5   (instr[30]),       // distinguishes add/sub and srl/sra
-    .funct7b0   (instr[25]),
+    .op         (instrD[6:0]),     // opcode
+    .funct3     (instrD[14:12]),
+    .funct7b5   (instrD[30]),      // distinguishes add/sub and srl/sra
+    .funct7b0   (instrD[25]),
     .regwrite   (regwrite),
     .immsrc     (immsrc),
     .alusrc     (alusrc),
-    .memwrite   (memwrite),        // goes straight out to data memory
+    .memwrite   (memwriteD),       // into the datapath pipeline
     .resultsrc  (resultsrc),
     .branch     (branch),
     .jump       (jump),
@@ -40,6 +41,7 @@ module rv32i_single (
     .clk        (clk),
     .reset      (reset),
     .regwrite   (regwrite),
+    .memwrite   (memwriteD),
     .immsrc     (immsrc),
     .alusrc     (alusrc),
     .resultsrc  (resultsrc),
@@ -49,6 +51,9 @@ module rv32i_single (
     .alucontrol (alucontrol),
     .pc         (pc),
     .instr      (instr),
+    .instrD     (instrD),
+    .memwriteM  (memwrite),        // out to data memory
+    .funct3M    (memfunct3),       // out to data memory
     .aluresult  (aluresult),
     .writedata  (writedata),
     .readdata   (readdata)

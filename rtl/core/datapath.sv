@@ -1,121 +1,230 @@
-//   Wires every datapath block together. 
-//   FETCH    pc_reg -> (pc goes out to instruction memory)
-//   DECODE   register_file reads rs1/rs2; extend builds the immediate
-//   EXECUTE  mux2 picks ALU operand B; alu computes; branch_comp compares
-//   MEMORY   (aluresult / writedata go out to data memory)
-//   WRITE    result_mux picks the value written back into rd
-//   NEXT     next_pc picks the next PC, which pc_reg loads at the clock edge
+// 5-stage pipelined datapath: F | D | E | M | W
+// Step 1: pipeline registers + flush on taken branch/jump.
+// No stalls or EX forwarding yet.
 
 module datapath (
   input  logic        clk,
   input  logic        reset,
-  // ---- control signals (from controller.sv)
-  input  logic        regwrite,     // write rd this cycle?
-  input  logic [2:0]  immsrc,       // immediate format
-  input  logic        alusrc,       // ALU operand B: rs2 (0) or immediate (1)
-  input  logic [2:0]  resultsrc,    // what to write back
+  // ---- control signals, decoded from instrD (D stage)
+  input  logic        regwrite,
+  input  logic        memwrite,     // NEW: must travel down the pipe
+  input  logic [2:0]  immsrc,
+  input  logic        alusrc,
+  input  logic [2:0]  resultsrc,
   input  logic        branch,
   input  logic        jump,
   input  logic        jalr,
-  input  logic [3:0]  alucontrol,   // ALU operation
-  // ---- instruction memory port
-  output logic [31:0] pc,           // address of the current instruction
-  input  logic [31:0] instr,        // the instruction at that address
-  // ---- data memory port
-  output logic [31:0] aluresult,    // ALU result; also the data memory address
-  output logic [31:0] writedata,    // rs2 value, stored by sb/sh/sw
-  input  logic [31:0] readdata      // data loaded from memory
+  input  logic [3:0]  alucontrol,
+  // ---- instruction memory port (F stage)
+  output logic [31:0] pc,
+  input  logic [31:0] instr,
+  output logic [31:0] instrD,       // NEW: connect this to the controller
+  // ---- data memory port (M stage)
+  output logic        memwriteM,    // NEW: connect to data memory
+  output logic [2:0]  funct3M,      // NEW: load/store size for data memory
+  output logic [31:0] aluresult,
+  output logic [31:0] writedata,
+  input  logic [31:0] readdata
 );
 
-  // Internal wires connecting the blocks below.
-  logic [31:0] pcnext;      // next PC, from next_pc to pc_reg
-  logic [31:0] pcplus4;     // pc + 4
-  logic [31:0] pctarget;    // pc + immediate
-  logic [31:0] immext;      // extended immediate
-  logic [31:0] srca;        // ALU operand A = rs1 value
-  logic [31:0] srcb;        // ALU operand B = rs2 value or immediate
-  logic [31:0] result;      // value written back to rd
-  logic        branchtaken; // branch condition true?
+  localparam logic [31:0] NOP = 32'h0000_0013;   // addi x0, x0, 0
+
+  // F
+  logic [31:0] pcnext, pcplus4F;
+  // D
+  logic [31:0] pcD, rf_rd1, rf_rd2, rd1D, rd2D, immextD;
+  // E
+  logic        regwriteE, memwriteE, alusrcE, branchE, jumpE, jalrE;
+  logic [2:0]  resultsrcE, funct3E;
+  logic [3:0]  alucontrolE;
+  logic [4:0]  rdE;
+  logic [31:0] pcE, rd1E, rd2E, immextE, srcbE, aluresultE;
+  logic [31:0] pcplus4E, pctargetE, pcnextE;
+  logic        branchtakenE, redirectE;
+  // M
+  logic        regwriteM;
+  logic [2:0]  resultsrcM;
+  logic [4:0]  rdM;
+  logic [31:0] pcplus4M, pctargetM, immextM;
+  // W
+  logic        regwriteW;
+  logic [2:0]  resultsrcW;
+  logic [4:0]  rdW;
+  logic [31:0] aluresultW, readdataW, pcplus4W, pctargetW, immextW, resultW;
 
   // ================================================================== FETCH
+  assign pcplus4F = pc + 32'd4;
+  assign pcnext   = redirectE ? pcnextE : pcplus4F;
+
   pc_reg u_pc_reg (
     .clk    (clk),
     .reset  (reset),
-    .en     (1'b1),         // single-cycle: the PC updates every cycle
+    .en     (1'b1),          // step 2: becomes ~stallF
     .pcnext (pcnext),
     .pc     (pc)
   );
 
-  next_pc u_next_pc (
-    .pc          (pc),
-    .immext      (immext),
-    .aluresult   (aluresult),   // jalr target = rs1 + imm, computed by ALU
-    .branch      (branch),
-    .jump        (jump),
-    .jalr        (jalr),
-    .branchtaken (branchtaken),
-    .pcnext      (pcnext),
-    .pcplus4     (pcplus4),
-    .pctarget    (pctarget)
-  );
+  // ----------------------------------------------------------------- IF/ID
+  always_ff @(posedge clk) begin
+    if (reset || redirectE) begin     // flush wrong-path instruction
+      instrD <= NOP;
+      pcD    <= 32'd0;
+    end else begin                    // step 2: hold when stallD
+      instrD <= instr;
+      pcD    <= pc;
+    end
+  end
 
   // ================================================================= DECODE
-  // Register fields are always in the same bit positions in RISC-V:
-  //   rs1 = instr[19:15], rs2 = instr[24:20], rd = instr[11:7]
-  //
- 
   register_file u_register_file (
-    .clk (clk),
-    .rst (reset),
-    .reg_write (regwrite),        // write enable
-    .rs1  (instr[19:15]),    // read address 1 = rs1
-    .rs2  (instr[24:20]),    // read address 2 = rs2
-    .rd  (instr[11:7]),     // write address  = rd
-    .write_data (result),          // write data     = output of the result mux
-    .rd1 (srca),            // rs1 value -> ALU operand A, branch_comp
-    .rd2 (writedata)        // rs2 value -> operand B mux, branch_comp, store data
+    .clk        (clk),
+    .rst        (reset),
+    .reg_write  (regwriteW),
+    .rs1        (instrD[19:15]),
+    .rs2        (instrD[24:20]),
+    .rd         (rdW),
+    .write_data (resultW),
+    .rd1        (rf_rd1),
+    .rd2        (rf_rd2)
   );
 
-  // Bhoomika's immediate generator (module "extend").
+  // W -> D bypass: read the value being written in this same cycle.
+  assign rd1D = (regwriteW && rdW != 5'd0 && rdW == instrD[19:15]) ? resultW : rf_rd1;
+  assign rd2D = (regwriteW && rdW != 5'd0 && rdW == instrD[24:20]) ? resultW : rf_rd2;
+
   extend u_extend (
-    .instr  (instr),
+    .instr  (instrD),
     .immsrc (immsrc),
-    .immext (immext)
+    .immext (immextD)
   );
+
+  // ----------------------------------------------------------------- ID/EX
+  always_ff @(posedge clk) begin
+    if (reset || redirectE) begin     // bubble (step 2: also on load-use)
+      {regwriteE, memwriteE, alusrcE, branchE, jumpE, jalrE} <= '0;
+      resultsrcE  <= '0;
+      alucontrolE <= '0;
+      funct3E     <= '0;
+      rdE         <= '0;
+      pcE         <= '0;
+      rd1E        <= '0;
+      rd2E        <= '0;
+      immextE     <= '0;
+    end else begin
+      regwriteE   <= regwrite;
+      memwriteE   <= memwrite;
+      alusrcE     <= alusrc;
+      branchE     <= branch;
+      jumpE       <= jump;
+      jalrE       <= jalr;
+      resultsrcE  <= resultsrc;
+      alucontrolE <= alucontrol;
+      funct3E     <= instrD[14:12];
+      rdE         <= instrD[11:7];
+      pcE         <= pcD;
+      rd1E        <= rd1D;
+      rd2E        <= rd2D;
+      immextE     <= immextD;
+    end
+  end
 
   // ================================================================ EXECUTE
-  // ALU operand B: register rs2 (R-type, branches) or immediate (everything
-  // with an immediate: addi, loads, stores, jalr).
   mux2 #(.WIDTH(32)) u_srcb_mux (
-    .d0  (writedata),       // rs2
-    .d1  (immext),          // immediate
-    .sel (alusrc),
-    .y   (srcb)
+    .d0  (rd2E),
+    .d1  (immextE),
+    .sel (alusrcE),
+    .y   (srcbE)
   );
 
   alu u_alu (
-    .a          (srca),
-    .b          (srcb),
-    .alucontrol (alucontrol),
-    .result     (aluresult)
+    .a          (rd1E),
+    .b          (srcbE),
+    .alucontrol (alucontrolE),
+    .result     (aluresultE)
   );
 
   branch_comp u_branch_comp (
-    .rd1         (srca),          // rs1
-    .rd2         (writedata),     // rs2 (always the register, never the immediate)
-    .funct3      (instr[14:12]),  // which comparison
-    .branchtaken (branchtaken)
+    .rd1         (rd1E),
+    .rd2         (rd2E),
+    .funct3      (funct3E),
+    .branchtaken (branchtakenE)
   );
+
+  // next_pc now works on the instruction in E.
+  next_pc u_next_pc (
+    .pc          (pcE),
+    .immext      (immextE),
+    .aluresult   (aluresultE),
+    .branch      (branchE),
+    .jump        (jumpE),
+    .jalr        (jalrE),
+    .branchtaken (branchtakenE),
+    .pcnext      (pcnextE),
+    .pcplus4     (pcplus4E),
+    .pctarget    (pctargetE)
+  );
+
+  assign redirectE = jumpE | jalrE | (branchE & branchtakenE);
+
+  // ----------------------------------------------------------------- EX/MEM
+  always_ff @(posedge clk) begin
+    if (reset) begin
+      regwriteM  <= 1'b0;
+      memwriteM  <= 1'b0;
+      resultsrcM <= '0;
+      funct3M    <= '0;
+      rdM        <= '0;
+      aluresult  <= '0;
+      writedata  <= '0;
+      pcplus4M   <= '0;
+      pctargetM  <= '0;
+      immextM    <= '0;
+    end else begin
+      regwriteM  <= regwriteE;
+      memwriteM  <= memwriteE;
+      resultsrcM <= resultsrcE;
+      funct3M    <= funct3E;
+      rdM        <= rdE;
+      aluresult  <= aluresultE;
+      writedata  <= rd2E;
+      pcplus4M   <= pcplus4E;
+      pctargetM  <= pctargetE;
+      immextM    <= immextE;
+    end
+  end
+
+  // ----------------------------------------------------------------- MEM/WB
+  always_ff @(posedge clk) begin
+    if (reset) begin
+      regwriteW  <= 1'b0;
+      resultsrcW <= '0;
+      rdW        <= '0;
+      aluresultW <= '0;
+      readdataW  <= '0;
+      pcplus4W   <= '0;
+      pctargetW  <= '0;
+      immextW    <= '0;
+    end else begin
+      regwriteW  <= regwriteM;
+      resultsrcW <= resultsrcM;
+      rdW        <= rdM;
+      aluresultW <= aluresult;
+      readdataW  <= readdata;
+      pcplus4W   <= pcplus4M;
+      pctargetW  <= pctargetM;
+      immextW    <= immextM;
+    end
+  end
 
   // ============================================================= WRITE-BACK
   result_mux u_result_mux (
-    .resultsrc (resultsrc),
-    .aluresult (aluresult),
-    .readdata  (readdata),
-    .pcplus4   (pcplus4),
-    .immext    (immext),
-    .pctarget  (pctarget),
-    .result    (result)          // goes back to the register file's wd3
+    .resultsrc (resultsrcW),
+    .aluresult (aluresultW),
+    .readdata  (readdataW),
+    .pcplus4   (pcplus4W),
+    .immext    (immextW),
+    .pctarget  (pctargetW),
+    .result    (resultW)
   );
 
 endmodule
